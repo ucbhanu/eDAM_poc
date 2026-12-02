@@ -4,8 +4,8 @@
   2 Authentication   OAuth token + API check
   3 Read input       asset export list (.xlsx/.csv)
   4 Resolve/download find each asset by Approval ID (fallback Title, Asset ID disambiguates),
-                     build Asset URL, download latest master file into <run>/input/<Approval ID>/
-  5 Tracker          <run>/output/Litigation_Export_Tracker.xlsx + summary
+                     build Asset URL, download latest master file into <input folder>/<run>/<Approval ID>/
+  5 Tracker          <output folder>/<run>/Litigation_Export_Tracker.xlsx + summary
 
 Manual steps (no public API): Annotation Viewer export, Audit Report, SharePoint upload, Folder Path link.
 """
@@ -25,6 +25,8 @@ MANUAL_STEPS = (
     "Annotation Viewer URL; export annotated versions as Version_1..n; "
     "Audit Report <Approval ID>_Audit_Report (Excel+PDF); SharePoint upload; Folder Path link"
 )
+# Large writes under the user profile can fail with "No space left" on managed laptops.
+DEFAULT_BASE = os.path.join(tempfile.gettempdir(), "edam_litigation")
 
 
 def parse_args():
@@ -32,8 +34,12 @@ def parse_args():
     parser = argparse.ArgumentParser(description="US Litigation Activity end-to-end workflow")
     parser.add_argument("input", nargs="?", default=os.getenv("INPUT_FILE"),
                         help="asset export list (.xlsx/.csv); default INPUT_FILE in .env")
-    # Large writes under the user profile can fail with "No space left" on managed laptops.
-    parser.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "edam_litigation"))
+    parser.add_argument("--input-dir", default=os.getenv("eDAM_INPUT_FOLDER") or os.path.join(DEFAULT_BASE, "input"),
+                        help="download folder; default eDAM_INPUT_FOLDER in .env")
+    parser.add_argument("--output-dir", default=os.getenv("eDAM_OUTPUT_FOLDER") or os.path.join(DEFAULT_BASE, "output"),
+                        help="deliverables folder; default eDAM_OUTPUT_FOLDER in .env")
+    parser.add_argument("--request-id", default=os.getenv("eDAM_REQUEST_ID"),
+                        help="prefix for the run folder name; default eDAM_REQUEST_ID in .env")
     parser.add_argument("--no-download", action="store_true", help="only resolve assets and URLs")
     return parser.parse_args()
 
@@ -119,9 +125,11 @@ def process_row(client, row, input_dir, output_dir, download):
 
 def main():
     args = parse_args()
-    run_dir = os.path.join(args.out, datetime.now().strftime("%Y%m%d_%H%M%S"))
-    input_dir = os.path.join(run_dir, "input")
-    output_dir = os.path.join(run_dir, "output")
+    run_name = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if args.request_id:
+        run_name = f"{args.request_id}_{run_name}"
+    input_dir = os.path.join(args.input_dir, run_name)
+    output_dir = os.path.join(args.output_dir, run_name)
     log_file = setup_logging(output_dir)
 
     log.info("[1/5] Configuration")

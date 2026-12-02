@@ -69,6 +69,11 @@ Copy-Item .env.example .env
 | `CLIENT_ID` | Integration client id |
 | `CLIENT_SECRET` | Integration client secret |
 | `PROXY` | `http://<user>:<password>@<proxy-host>:<port>` (optional) |
+| `eDAM_INPUT_FOLDER` | Download folder (optional, default `%TEMP%\edam_litigation\input`) |
+| `eDAM_OUTPUT_FOLDER` | Deliverables folder (optional, default `%TEMP%\edam_litigation\output`) |
+| `eDAM_REQUEST_ID` | Prefix for the run folder name, e.g. `REQ-2026-001` (optional) |
+
+On managed laptops the user profile can be quota-limited; keep `eDAM_INPUT_FOLDER` outside `C:\Users\<you>` for large runs.
 
 `.env` is git-ignored. Never commit it.
 
@@ -117,7 +122,9 @@ python workflow.py "C:\path\to\asset_export_list.xlsx"
 | Option | Default | Description |
 |---|---|---|
 | `input` | `INPUT_FILE` in `.env` | Asset export list (.xlsx/.csv) |
-| `--out` | `%TEMP%\edam_litigation` | Base output folder (a timestamped run folder is created) |
+| `--input-dir` | `eDAM_INPUT_FOLDER` | Download folder |
+| `--output-dir` | `eDAM_OUTPUT_FOLDER` | Deliverables folder |
+| `--request-id` | `eDAM_REQUEST_ID` | Run folder prefix; run folder is `<request id>_<yyyymmdd_hhmmss>` |
 | `--no-download` | off | Only resolve assets and URLs, skip file download |
 
 Exit code is `0` when every row is matched and downloaded, `1` if any row needs attention.
@@ -126,19 +133,19 @@ For each row the script:
 1. Searches by `Approval ID` (`byr_approvalId`); if nothing is found, searches by `Title` (`byr_Title`).
 2. If several assets match, filters by `Asset ID`. If it is still ambiguous, the row is flagged *Multiple matches – add Asset ID*.
 3. Builds the **Asset URL**: `<URL>contentitems/<Record ID>`.
-4. Downloads the latest master file into `<out>\<run>\input\<Approval ID>\` and creates the deliverable folder `<out>\<run>\output\<Approval ID>\` (`Local Folder` column).
+4. Downloads the latest master file into `<input folder>\<run>\<Approval ID>\` and creates the deliverable folder `<output folder>\<run>\<Approval ID>\` (`Local Folder` column).
 
-Output:
+Output (`<run>` = `REQ-2026-001_20261103_184313`):
 ```
-%TEMP%\edam_litigation\20261103_184313\
-├── input\                         downloaded master files
-│   ├── APP-0001\<master file>
-│   └── APP-0002\<master file>
-└── output\                        deliverables
-    ├── Litigation_Export_Tracker.xlsx
-    ├── workflow.log
-    ├── APP-0001\                  Version_1..n, Audit Report (manual)
-    └── APP-0002\
+<eDAM_INPUT_FOLDER>\<run>\          downloaded master files
+├── APP-0001\<master file>
+└── APP-0002\<master file>
+
+<eDAM_OUTPUT_FOLDER>\<run>\         deliverables
+├── Litigation_Export_Tracker.xlsx
+├── workflow.log
+├── APP-0001\                      Version_1..n, Audit Report (manual)
+└── APP-0002\
 ```
 
 Tracker columns: `Approval ID, Title, Asset ID, Record ID, Match Status, Asset URL, Annotation Viewer URL, Downloaded File, Local Folder, Folder Path, Manual Steps Pending, Notes`.
@@ -159,7 +166,7 @@ In eDAM: **Reports → Task Report LMR CH** → enter the Approval ID → **Cont
 Export as **Excel** and **PDF**, named `<Approval ID>_Audit_Report`, into the same folder.
 
 ### Step 5 [manual]: Upload to SharePoint
-Upload the `output` folder from `<out>\<run>\output\` to SharePoint **Aprimo → Export** (Litigation Teams channel → General). Request channel access if needed.
+Upload the run folder `<output folder>\<run>\` to SharePoint **Aprimo → Export** (Litigation Teams channel → General). Request channel access if needed.
 
 ### Step 6 [manual]: Share folder link
 1. Select the uploaded folder in SharePoint → **Copy Link**.
