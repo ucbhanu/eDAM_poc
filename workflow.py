@@ -1,94 +1,171 @@
-"""Workflow: export DAM record metadata to CSV and JSON (read-only).
+"""US Litigation Activity - end-to-end workflow.
 
-Steps:
-  1. Authenticate (client_credentials)
-  2. Page through records
-  3. Fetch each record's fields
-  4. Write output/records_<timestamp>.csv and .json
+  1 Configuration    .env and input file
+  2 Authentication   OAuth token + API check
+  3 Read input       asset export list (.xlsx/.csv)
+  4 Resolve/download find each asset by Approval ID (fallback Title, Asset ID disambiguates),
+                     build Asset URL, download latest master file into <run>/input/<Approval ID>/
+  5 Tracker          <run>/output/Litigation_Export_Tracker.xlsx + summary
+
+Manual steps (no public API): Annotation Viewer export, Audit Report, SharePoint upload, Folder Path link.
 """
 import argparse
-import csv
-import json
 import logging
 import os
+import sys
+import tempfile
+from collections import Counter
 from datetime import datetime
 
-from api_client import AprimoClient
-from records import field_values, get_record, list_records
+from dotenv import load_dotenv
 
 log = logging.getLogger("workflow")
+REQUIRED_ENV = ("URL", "AUTH_URL", "CLIENT_ID", "CLIENT_SECRET")
+MANUAL_STEPS = (
+    "Annotation Viewer URL; export annotated versions as Version_1..n; "
+    "Audit Report <Approval ID>_Audit_Report (Excel+PDF); SharePoint upload; Folder Path link"
+)
 
 
-def step_authenticate(client):
-    log.info("Step 1/4: authenticate")
-    client.tokens.get_token()
-    log.info("  token OK")
+def parse_args():
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="US Litigation Activity end-to-end workflow")
+    parser.add_argument("input", nargs="?", default=os.getenv("INPUT_FILE"),
+                        help="asset export list (.xlsx/.csv); default INPUT_FILE in .env")
+    # Large writes under the user profile can fail with "No space left" on managed laptops.
+    parser.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "edam_litigation"))
+    parser.add_argument("--no-download", action="store_true", help="only resolve assets and URLs")
+    return parser.parse_args()
 
 
-def step_collect_ids(client, max_records, page_size):
-    log.info("Step 2/4: list records (max=%s)", max_records)
-    ids, page = [], 1
-    while len(ids) < max_records:
-        result = list_records(client, page=page, page_size=page_size)
-        items = result.get("items", [])
-        if not items:
-            break
-        ids.extend(item["id"] for item in items)
-        log.info("  page %s: %s ids (total available %s)", page, len(items), result.get("totalCount"))
-        page += 1
-    return ids[:max_records]
+def setup_logging(log_dir):
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, "workflow.log")
+    # Windows console/redirect defaults to cp1252, which fails on some asset file names.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(log_file, encoding="utf-8")],
+    )
+    return log_file
 
 
-def step_fetch_metadata(client, ids):
-    log.info("Step 3/4: fetch fields for %s records", len(ids))
-    rows = []
-    for i, record_id in enumerate(ids, 1):
+def check_config(input_file):
+    missing = [k for k in REQUIRED_ENV if not os.getenv(k)]
+    if missing:
+        raise SystemExit(f".env missing: {', '.join(missing)} (copy .env.example to .env)")
+    if not input_file:
+        raise SystemExit("no input file: pass it as argument or set INPUT_FILE in .env")
+    if not os.path.isfile(input_file):
+        raise SystemExit(f"input file not found: {input_file}")
+
+
+def resolve_asset(client, row):
+    """Return (record, status). Approval ID first, then Title; Asset ID disambiguates."""
+    from asset_search import find_by_approval_id, find_by_title
+
+    approval_id, title, asset_id = row.get("Approval ID"), row.get("Title"), row.get("Asset ID")
+    matches, source = [], None
+    if approval_id:
+        matches, source = find_by_approval_id(client, approval_id), "Approval ID"
+    if not matches and title:
+        matches, source = find_by_title(client, title), "Title"
+    if asset_id:
+        matches = [m for m in matches if m["id"].lower() == asset_id.lower()] or matches
+    if not matches:
+        return None, "Not found"
+    if len(matches) > 1:
+        return None, f"Multiple matches by {source} ({len(matches)}) - add Asset ID"
+    return matches[0], f"Matched by {source}"
+
+
+def process_row(client, row, input_dir, output_dir, download):
+    from asset_download import download_latest
+    from asset_search import APPROVAL_ID_FIELD, TITLE_FIELD, asset_url, field_values
+
+    result = dict(row)
+    record, status = resolve_asset(client, row)
+    result["Match Status"] = status
+    result["Manual Steps Pending"] = MANUAL_STEPS
+    if not record:
+        return result
+
+    fields = field_values(record)
+    approval_id = row.get("Approval ID") or fields.get(APPROVAL_ID_FIELD) or record["id"]
+    result.update({
+        "Approval ID": approval_id,
+        "Title": row.get("Title") or fields.get(TITLE_FIELD) or "",
+        "Record ID": record["id"],
+        "Asset URL": asset_url(record["id"]),
+    })
+    # Manual deliverables (Version_n, Audit Report) go into the output folder.
+    deliverables = os.path.join(output_dir, approval_id)
+    os.makedirs(deliverables, exist_ok=True)
+    result["Local Folder"] = os.path.abspath(deliverables)
+
+    if download:
         try:
-            record = get_record(client, record_id)
-            rows.append({"id": record_id, "status": record.get("status"), **field_values(record)})
+            folder = os.path.join(input_dir, approval_id)
+            os.makedirs(folder, exist_ok=True)
+            path = download_latest(client, record["id"], folder)
+            result["Downloaded File"] = os.path.basename(path)
+            log.info("    downloaded %s (%s bytes)", result["Downloaded File"], os.path.getsize(path))
         except Exception as exc:
-            log.warning("  %s failed: %s", record_id, exc)
-        if i % 10 == 0:
-            log.info("  %s/%s", i, len(ids))
-    return rows
-
-
-def step_export(rows, out_dir):
-    log.info("Step 4/4: export")
-    os.makedirs(out_dir, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    json_path = os.path.join(out_dir, f"records_{stamp}.json")
-    csv_path = os.path.join(out_dir, f"records_{stamp}.csv")
-
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(rows, f, indent=2, ensure_ascii=False)
-
-    columns = sorted({key for row in rows for key in row}, key=lambda c: (c not in ("id", "status"), c))
-    with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=columns)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in row.items()})
-
-    log.info("  %s", json_path)
-    log.info("  %s", csv_path)
+            result["Notes"] = f"Download failed: {exc}"
+    log.info("    %s -> %s", status, result["Asset URL"])
+    return result
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Export Aprimo DAM record metadata")
-    parser.add_argument("--max", type=int, default=20, help="maximum records to export")
-    parser.add_argument("--page-size", type=int, default=50)
-    parser.add_argument("--out", default="output")
-    args = parser.parse_args()
+    args = parse_args()
+    run_dir = os.path.join(args.out, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    input_dir = os.path.join(run_dir, "input")
+    output_dir = os.path.join(run_dir, "output")
+    log_file = setup_logging(output_dir)
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    log.info("[1/5] Configuration")
+    check_config(args.input)
+    import config
+    from api_client import AprimoClient
+    from tracker import read_input, write_tracker
+
+    log.info("  DAM:   %s", config.DAM_UI_URL)
+    log.info("  Input: %s", args.input)
+    log.info("  Downloads:    %s", os.path.abspath(input_dir))
+    log.info("  Deliverables: %s", os.path.abspath(output_dir))
+
+    log.info("[2/5] Authentication and API check")
     client = AprimoClient()
-    step_authenticate(client)
-    ids = step_collect_ids(client, args.max, min(args.page_size, args.max))
-    rows = step_fetch_metadata(client, ids)
-    step_export(rows, args.out)
-    log.info("Done: %s records exported", len(rows))
+    total = client.get("records", headers={"pageSize": "1"}).get("totalCount")
+    log.info("  token OK, %s records visible", total)
+
+    log.info("[3/5] Read input")
+    rows = read_input(args.input)
+    log.info("  %s rows", len(rows))
+
+    log.info("[4/5] Resolve assets%s", "" if args.no_download else " and download latest master files")
+    results = []
+    for i, row in enumerate(rows, 1):
+        log.info("  (%s/%s) %s", i, len(rows), row.get("Approval ID") or row.get("Title") or row.get("Asset ID"))
+        results.append(process_row(client, row, input_dir, output_dir, not args.no_download))
+
+    log.info("[5/5] Tracker and summary")
+    tracker = write_tracker(results, os.path.join(output_dir, "Litigation_Export_Tracker.xlsx"))
+    matched = sum(1 for r in results if r.get("Record ID"))
+    downloaded = sum(1 for r in results if r.get("Downloaded File"))
+    issues = [r for r in results if not r.get("Record ID") or r.get("Notes")]
+    log.info("  rows=%s matched=%s downloaded=%s issues=%s", len(results), matched, downloaded, len(issues))
+    grouped = Counter(
+        (r.get("Approval ID") or r.get("Title"), r.get("Match Status"), r.get("Notes") or "") for r in issues
+    )
+    for (key, status, notes), count in grouped.items():
+        log.warning("  %s (%s rows): %s %s", key, count, status, notes)
+    log.info("  Tracker: %s", os.path.abspath(tracker))
+    log.info("  Log:     %s", os.path.abspath(log_file))
+    log.info("  Next: manual steps (Annotation Viewer export, Audit Report, SharePoint upload) - see README")
+    return 1 if issues else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

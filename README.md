@@ -8,31 +8,27 @@ Python automation for an Aprimo DAM tenant using the Aprimo REST API with OAuth2
 
 | File | Purpose |
 |---|---|
+| `workflow.py` | **End-to-end US Litigation workflow** (entry point, see section 3) |
 | `config.py` | Loads settings from `.env` (URLs, client id/secret, proxy) |
 | `aprimo_session.py` | Builds the HTTP session: corporate proxy + Windows CA certificate bundle |
 | `aprimo_auth.py` | `TokenProvider` – gets and caches the OAuth token, renews it before expiry |
 | `api_client.py` | `AprimoClient` – adds auth + API headers to every call (`get`, `post`) |
-| `records.py` | Record helpers: `list_records`, `get_record`, `field_values` |
-| `poc.py` | Small proof of concept: token → list records → read one record's metadata |
-| `workflow.py` | Workflow: export record metadata to CSV/JSON |
-| `asset_search.py` | Find assets by Approval ID (`byr_approvalId`) or Title (`byr_Title`); build Spaces asset URL |
-| `asset_download.py` | Download the latest master file via a download order; list file versions |
+| `asset_search.py` | Find assets by Approval ID (`byr_approvalId`) or Title (`byr_Title`); field values; Spaces asset URL |
+| `asset_download.py` | Download the latest master file via a download order |
 | `tracker.py` | Read the asset export list (.xlsx/.csv) and write the tracker Excel |
-| `litigation_export.py` | **US Litigation Activity workflow** (see section 3) |
-| `samples/litigation_input_sample.csv` | Sample input for the litigation workflow |
+| `referance/` | Input asset export list (`US Litigation Request_Lotrimin_2026.xlsx`) |
 | `requirements.txt` | Python dependencies |
 | `.env.example` | Template for `.env` |
 
 ```mermaid
 flowchart LR
-    L[litigation_export.py] --> SR[asset_search.py]
-    L --> D[asset_download.py]
-    L --> TR[tracker.py]
+    W[workflow.py] --> SR[asset_search.py]
+    W --> D[asset_download.py]
+    W --> TR[tracker.py]
+    W --> C
     SR --> C
     D --> C
-    W[workflow.py / poc.py] --> R[records.py]
-    R --> C[api_client.py]
-    C --> A[aprimo_auth.py]
+    C[api_client.py] --> A[aprimo_auth.py]
     C --> S[aprimo_session.py]
     A --> S
     S --> CFG[config.py / .env]
@@ -69,48 +65,26 @@ Copy-Item .env.example .env
 | `URL` | `https://<tenant>.dam.aprimo.com/dam/` (Spaces UI, used for Asset URLs) |
 | `AUTH_URL` | `https://<tenant>.aprimo.com/login/connect/token` |
 | `API_BASE` | `https://<tenant>.dam.aprimo.com/api/core/` (optional, derived from `URL`) |
-| `INPUT_FILE` | Default input for `litigation_export.py` (optional) |
+| `INPUT_FILE` | Default input for `workflow.py`, e.g. `referance/US Litigation Request_Lotrimin_2026.xlsx` (optional) |
 | `CLIENT_ID` | Integration client id |
 | `CLIENT_SECRET` | Integration client secret |
 | `PROXY` | `http://<user>:<password>@<proxy-host>:<port>` (optional) |
 
 `.env` is git-ignored. Never commit it.
 
-### Step 4: Verify authentication (POC)
+### Step 4: Run the workflow
 ```powershell
-python poc.py
+python workflow.py                                  # uses INPUT_FILE from .env
+python workflow.py "C:\path\to\asset_export_list.xlsx"
 ```
-Expected output:
-```
-Step 1: token
-  OK (client_credentials)
-Step 2: list records
-  totalCount=<n>
-  - <record id>  status=Released ...
-Step 3: record <record id> with fields
-  18 populated fields
-  byr_Title: ...
-```
-
-### Step 5: Run the workflow
-```powershell
-python workflow.py --max 20
-```
-
-| Option | Default | Description |
-|---|---|---|
-| `--max` | `20` | Maximum number of records to export |
-| `--page-size` | `50` | Records per API page |
-| `--out` | `output` | Output folder |
-
-Result: `output/records_<timestamp>.csv` and `.json` with one row per record (`id`, `status`, and all populated `byr_*` fields).
-Classification/option fields contain Aprimo IDs, not labels.
+The workflow checks `.env`, authenticates, then processes the input (see section 3).
+Step 2 of its output (`token OK, <n> records visible`) confirms authentication.
 
 ---
 
 ## 3. US Litigation Activity process
 
-Based on *US Litigation Activity.pdf*. Steps marked **[auto]** are done by `litigation_export.py`; steps marked **[manual]** have no public API and are still done in the eDAM UI.
+Based on *US Litigation Activity.pdf*. Steps marked **[auto]** are done by `workflow.py`; steps marked **[manual]** have no public API and are still done in the eDAM UI.
 
 ```mermaid
 flowchart TD
@@ -133,30 +107,38 @@ Get the list from the US Team. Save it as `.xlsx` or `.csv` with these columns (
 | `Title` | fallback | Used when no Approval ID is given or nothing is found |
 | `Asset ID` | optional | Record ID; used to pick the right asset when several match |
 
-See `samples/litigation_input_sample.csv`.
+Place the file in `referance/` (e.g. `referance/US Litigation Request_Lotrimin_2026.xlsx`) and set `INPUT_FILE` in `.env`, or pass the path as an argument.
 
 ### Step 2 [auto]: Find assets, fill Asset URL, download files
 ```powershell
-python litigation_export.py "C:\path\to\asset_export_list.xlsx"
+python workflow.py "C:\path\to\asset_export_list.xlsx"
 ```
 
 | Option | Default | Description |
 |---|---|---|
-| `--out` | `output\litigation` | Base output folder (a timestamped run folder is created) |
+| `input` | `INPUT_FILE` in `.env` | Asset export list (.xlsx/.csv) |
+| `--out` | `%TEMP%\edam_litigation` | Base output folder (a timestamped run folder is created) |
 | `--no-download` | off | Only resolve assets and URLs, skip file download |
+
+Exit code is `0` when every row is matched and downloaded, `1` if any row needs attention.
 
 For each row the script:
 1. Searches by `Approval ID` (`byr_approvalId`); if nothing is found, searches by `Title` (`byr_Title`).
 2. If several assets match, filters by `Asset ID`. If it is still ambiguous, the row is flagged *Multiple matches – add Asset ID*.
 3. Builds the **Asset URL**: `<URL>contentitems/<Record ID>`.
-4. Creates folder `output\litigation\<run>\<Approval ID>\` and downloads the latest master file into it.
+4. Downloads the latest master file into `<out>\<run>\input\<Approval ID>\` and creates the deliverable folder `<out>\<run>\output\<Approval ID>\` (`Local Folder` column).
 
 Output:
 ```
-output\litigation\20261103_184313\
-├── Litigation_Export_Tracker.xlsx
-├── APP-0001\<master file>
-└── APP-0002\<master file>
+%TEMP%\edam_litigation\20261103_184313\
+├── input\                         downloaded master files
+│   ├── APP-0001\<master file>
+│   └── APP-0002\<master file>
+└── output\                        deliverables
+    ├── Litigation_Export_Tracker.xlsx
+    ├── workflow.log
+    ├── APP-0001\                  Version_1..n, Audit Report (manual)
+    └── APP-0002\
 ```
 
 Tracker columns: `Approval ID, Title, Asset ID, Record ID, Match Status, Asset URL, Annotation Viewer URL, Downloaded File, Local Folder, Folder Path, Manual Steps Pending, Notes`.
@@ -177,7 +159,7 @@ In eDAM: **Reports → Task Report LMR CH** → enter the Approval ID → **Cont
 Export as **Excel** and **PDF**, named `<Approval ID>_Audit_Report`, into the same folder.
 
 ### Step 5 [manual]: Upload to SharePoint
-Upload the complete run folder from `output\litigation\<run>\` to SharePoint **Aprimo → Export** (Litigation Teams channel → General). Request channel access if needed.
+Upload the `output` folder from `<out>\<run>\output\` to SharePoint **Aprimo → Export** (Litigation Teams channel → General). Request channel access if needed.
 
 ### Step 6 [manual]: Share folder link
 1. Select the uploaded folder in SharePoint → **Copy Link**.
@@ -222,11 +204,10 @@ Username/password login is **not** supported for scripts (the UI client `DamUI` 
 
 ```python
 from api_client import AprimoClient
-from records import list_records, get_record, field_values
+from asset_search import field_values, find_by_approval_id
 
 client = AprimoClient()
-page = list_records(client, page=1, page_size=10)
-record = get_record(client, page["items"][0]["id"])
+record = find_by_approval_id(client, "APP-0001")[0]
 print(field_values(record)["byr_Title"])
 
 # Any other /api/core endpoint

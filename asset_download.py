@@ -10,14 +10,6 @@ def latest_master_file(client, record_id):
     return record.get("masterFileLatestVersion") or {}
 
 
-def file_versions(client, record_id):
-    files = client.get(f"record/{record_id}/files").get("items", [])
-    versions = []
-    for f in files:
-        versions.extend(client.get(f"file/{f['id']}/fileversions").get("items", []))
-    return sorted(versions, key=lambda v: v.get("versionNumber") or 0)
-
-
 def create_download_order(client, record_id, timeout=120, poll=3):
     order = client.post(
         "orders",

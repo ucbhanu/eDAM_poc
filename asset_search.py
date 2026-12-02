@@ -25,5 +25,15 @@ def find_by_title(client, title):
     return search_records(client, f"FieldName('{TITLE_FIELD}') = {_quote(title)}")
 
 
+def field_values(record):
+    """Flatten the expanded `fields` of a record into {fieldName: first value}."""
+    result = {}
+    for field in (record.get("fields") or {}).get("items", []):
+        values = field.get("localizedValues") or []
+        first = values[0] if values else {}
+        result[field.get("fieldName")] = first.get("value", first.get("values"))
+    return result
+
+
 def asset_url(record_id):
     return f"{config.DAM_UI_URL}contentitems/{record_id}"
